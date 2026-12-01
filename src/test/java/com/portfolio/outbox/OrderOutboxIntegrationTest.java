@@ -180,5 +180,17 @@ class OrderOutboxIntegrationTest {
         mockMvc.perform(get("/api/v1/orders/99999"))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.title").value("Resource Not Found"));
+
+        mockMvc.perform(post("/api/v1/orders")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"customerName": "Alice", "currency": "USD", "totalCents": 19.99}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.title").value("Malformed Request"));
+
+        mockMvc.perform(get("/api/v1/outbox").param("page", "2147483647"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.title").value("Invalid Request"));
     }
 }

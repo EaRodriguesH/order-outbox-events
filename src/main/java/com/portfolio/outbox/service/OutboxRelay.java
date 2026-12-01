@@ -10,6 +10,7 @@ import org.springframework.stereotype.Service;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.UUID;
 
@@ -49,7 +50,7 @@ public class OutboxRelay {
     }
 
     public RelayCycleResult relayOnce(String workerId) {
-        Instant now = Instant.now(clock);
+        Instant now = Instant.now(clock).truncatedTo(ChronoUnit.MILLIS);
         List<ClaimedOutboxEvent> batch = claimStore.claimBatch(
                 workerId,
                 properties.getRelay().getBatchSize(),
@@ -61,21 +62,26 @@ public class OutboxRelay {
         int deadLettered = 0;
 
         for (ClaimedOutboxEvent event : batch) {
+            if (!claimStore.refreshLeaseIfOwned(event.id(), workerId, Instant.now(clock))) {
+                continue;
+            }
             try {
                 eventBroker.publish(event.toMessage());
-                claimStore.markPublished(event.id(), Instant.now(clock));
-                published++;
+                if (claimStore.markPublished(event.id(), workerId, Instant.now(clock))) {
+                    published++;
+                }
             } catch (RuntimeException ex) {
                 log.warn("Outbox relay {} failed to publish event {}: {}", workerId, event.eventId(), ex.getMessage());
-                boolean isDeadLetter = claimStore.markFailed(
+                OutboxClaimStore.FailureOutcome outcome = claimStore.markFailed(
                         event.id(),
+                        workerId,
                         ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage(),
                         Instant.now(clock),
                         properties.getRelay().getInitialBackoff(),
                         properties.getRelay().getMaxBackoff());
-                if (isDeadLetter) {
+                if (outcome == OutboxClaimStore.FailureOutcome.DEAD_LETTERED) {
                     deadLettered++;
-                } else {
+                } else if (outcome == OutboxClaimStore.FailureOutcome.RETRIED) {
                     retried++;
                 }
             }

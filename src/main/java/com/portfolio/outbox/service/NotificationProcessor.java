@@ -11,6 +11,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 
 @Component
 public class NotificationProcessor {
@@ -35,7 +36,7 @@ public class NotificationProcessor {
             return false;
         }
 
-        Instant now = Instant.now(clock);
+        Instant now = Instant.now(clock).truncatedTo(ChronoUnit.MILLIS);
         processedEventRepository.saveAndFlush(new ProcessedEvent(message.eventId(), consumerName, now));
 
         String summary = message.eventType() + " for order #" + message.aggregateId();

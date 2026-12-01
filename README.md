@@ -14,9 +14,9 @@ Serviço de pedidos em Java 21 + Spring Boot 3.5 demonstrando o padrão **Transa
 ### O que o código implementa
 
 - **Escrita atômica (Transactional Outbox)**: criar ou cancelar um pedido grava a linha em `orders` e o evento correspondente em `outbox_events` na mesma transação SQL.
-- **Claim atômico e múltiplas instâncias**: o publicador (`OutboxRelay`) seleciona lotes pendentes com lock pessimista (`PESSIMISTIC_WRITE`), marca os eventos como `PROCESSING` com `claimed_by` e `claimed_at` (lease) e commita antes de chamar o broker. Várias instâncias podem rodar em paralelo sem publicar o mesmo evento duas vezes.
+- **Claim atômico e múltiplas instâncias (em processo)**: o publicador (`OutboxRelay`) seleciona lotes pendentes com lock pessimista (`PESSIMISTIC_WRITE`), marca os eventos como `PROCESSING` com `claimed_by` e `claimed_at` (lease) e commita antes de chamar o broker. Antes de publicar cada item do lote, o worker renova o lease se ainda for dono; `markPublished` e `markFailed` também conferem status e dono (`claimed_by`), impedindo que um worker atrasado sobrescreva um evento já publicado. A entrega segue semântica **at-least-once** (se um envio individual exceder `leaseDuration`, outro worker pode assumir e o consumidor idempotente evita efeito duplicado).
 - **Retentativa com backoff exponencial e fila morta**: falhas ao publicar incrementam `attempt_count` e agendam `next_attempt_at` com backoff exponencial (`initialBackoff * 2^(attempt-1)` limitado por `maxBackoff`). Ao atingir `maxAttempts`, o evento vai para `DEAD_LETTER` e pode ser recolocado na fila via endpoint `/requeue`.
-- **Recuperação de queda no meio do envio**: se uma instância cair enquanto um evento está em `PROCESSING`, outra instância (ou a mesma após reiniciar) recupera o evento assim que o `leaseDuration` expirar.
+- **Recuperação de worker travado (simulada em processo)**: se um worker parar de responder enquanto um evento está em `PROCESSING`, outro worker do mesmo processo recupera o evento assim que `leaseDuration` expirar.
 - **Consumidor idempotente**: `IdempotentOrderEventConsumer` grava `(event_id, consumer_name)` em `processed_events` na mesma transação em que cria `order_notifications`, descartando duplicatas (inclusive concorrentes) sem duplicar o efeito.
 - **Memória limitada no broker em memória**: o histórico em memória mantém no máximo `outbox.broker.max-history-size` mensagens (padrão `1000`).
 
@@ -83,7 +83,7 @@ curl -s http://localhost:8080/api/v1/notifications
 ### Decisões técnicas e limitações
 
 - **Broker em memória (`InMemoryEventBroker`)**: sem Kafka, RabbitMQ ou persistência de fila fora do banco; a entrega ocorre no mesmo processo Java e os assinantes são chamados de forma síncrona.
-- **Banco H2 em memória + Flyway**: facilita execução local e testes offline; o estado não sobrevive ao encerramento do processo.
+- **Banco H2 em memória + Flyway**: facilita execução local e testes offline, mas **os dados não sobrevivem ao reinício do processo JVM** e outros processos não enxergam a mesma instância H2. A coordenação entre múltiplos publicadores e a recuperação de lease expirado são demonstradas no mesmo processo sobre o mesmo datasource; para múltiplos processos ou sobrevivência a reinício real é necessário configurar um banco relacional persistente externo.
 - **Sem `SKIP LOCKED` nativo**: como o H2 não oferece `FOR UPDATE SKIP LOCKED` com a mesma semântica do PostgreSQL, o claim usa `PESSIMISTIC_WRITE` em transação curta (serializando o claim entre instâncias sem bloquear o envio ao broker).
 - **Sem autenticação/autorização**: endpoints são abertos para demonstração local.
 
@@ -99,9 +99,9 @@ Order service in Java 21 + Spring Boot 3.5 demonstrating the **Transactional Out
 ### What the code implements
 
 - **Atomic persistence (Transactional Outbox)**: creating or cancelling an order writes the row in `orders` and the corresponding event in `outbox_events` inside the same SQL transaction.
-- **Atomic claiming & multiple publisher instances**: `OutboxRelay` claims due batches with `PESSIMISTIC_WRITE`, marks rows as `PROCESSING` with `claimed_by` and `claimed_at` (lease), and commits before calling the broker. Multiple instances can run concurrently without publishing the same event twice.
+- **Atomic claiming & multiple publisher instances (in-process)**: `OutboxRelay` claims due batches with `PESSIMISTIC_WRITE`, marks rows as `PROCESSING` with `claimed_by` and `claimed_at` (lease), and commits before calling the broker. Before publishing each item, the worker refreshes its lease if still owner; `markPublished` and `markFailed` also verify status and owner (`claimed_by`) so a slow worker cannot corrupt an already published event. Delivery is **at-least-once** (if an individual send exceeds `leaseDuration`, another worker may reclaim it and the idempotent consumer prevents duplicate side effects).
 - **Retry with exponential backoff & dead-letter**: publish failures increment `attempt_count` and schedule `next_attempt_at` using exponential backoff (`initialBackoff * 2^(attempt-1)` capped at `maxBackoff`). Reaching `maxAttempts` moves the event to `DEAD_LETTER`, which can be manually requeued via `/requeue`.
-- **Mid-send crash recovery**: if a publisher crashes while an event is `PROCESSING`, another instance (or the restarted one) reclaims it once `leaseDuration` expires.
+- **Stalled-worker recovery (simulated in-process)**: if a worker stops responding while an event is `PROCESSING`, another worker in the same process reclaims it once `leaseDuration` expires.
 - **Idempotent consumer**: `IdempotentOrderEventConsumer` records `(event_id, consumer_name)` in `processed_events` inside the same transaction as `order_notifications`, ignoring duplicate deliveries (including concurrent ones).
 - **Bounded broker history**: the in-memory broker keeps at most `outbox.broker.max-history-size` messages (default `1000`).
 
@@ -168,6 +168,6 @@ curl -s http://localhost:8080/api/v1/notifications
 ### Technical decisions and limitations
 
 - **In-memory broker (`InMemoryEventBroker`)**: no Kafka, RabbitMQ, or external queue persistence; delivery happens synchronously in the same JVM process.
-- **In-memory H2 + Flyway**: chosen for zero-dependency local runs and offline tests; data is lost on process shutdown.
+- **In-memory H2 + Flyway**: chosen for zero-dependency local runs and offline tests, meaning **data is lost on JVM shutdown** and separate OS processes do not share the database. Multi-publisher coordination and expired-lease recovery are demonstrated in-process against the shared datasource; multi-process deployment or crash recovery across JVM restarts requires pointing `spring.datasource.url` to an external persistent database.
 - **No native `SKIP LOCKED`**: because H2 lacks PostgreSQL-style `FOR UPDATE SKIP LOCKED`, claiming uses a short `PESSIMISTIC_WRITE` transaction (serializing batch claims while keeping broker publishing outside the lock).
 - **No authentication/authorization**: endpoints are open for local demonstration.

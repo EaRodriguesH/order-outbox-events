@@ -293,4 +293,73 @@ class OutboxReliabilityTest {
             pool.shutdownNow();
         }
     }
+
+    @Test
+    void shouldNotLetStaleWorkerOverwritePublishedEventAfterLeaseExpiry() {
+        orderService.createOrder(new CreateOrderRequest("Fabi", "USD", 3_000L));
+        MutableClock clock = new MutableClock(Instant.now().plusSeconds(1));
+
+        // Worker A claims the event
+        List<ClaimedOutboxEvent> claimedByA = claimStore.claimBatch(
+                "worker-A", 5, clock.instant(), properties.getRelay().getLeaseDuration());
+        assertThat(claimedByA).hasSize(1);
+        long outboxId = claimedByA.getFirst().id();
+
+        // Lease expires; Worker B reclaims and publishes successfully
+        clock.advance(Duration.ofSeconds(35));
+        OutboxRelay workerB = new OutboxRelay(claimStore, realBroker, properties, clock);
+        assertThat(workerB.relayOnce("worker-B").published()).isEqualTo(1);
+        assertThat(outboxEventRepository.findById(outboxId).orElseThrow().getStatus())
+                .isEqualTo(OutboxStatus.PUBLISHED);
+
+        // Stale Worker A wakes up and reports failure -> MUST NOT revert PUBLISHED to PENDING or DEAD_LETTER
+        claimStore.markFailed(
+                outboxId,
+                "worker-A",
+                "Late timeout from stale worker A",
+                clock.instant(),
+                properties.getRelay().getInitialBackoff(),
+                properties.getRelay().getMaxBackoff());
+
+        OutboxEvent afterStaleFailure = outboxEventRepository.findById(outboxId).orElseThrow();
+        assertThat(afterStaleFailure.getStatus()).isEqualTo(OutboxStatus.PUBLISHED);
+        assertThat(afterStaleFailure.getAttemptCount()).isZero();
+        assertThat(afterStaleFailure.getLastError()).isNull();
+    }
+
+    @Test
+    void shouldHandleConcurrentCancellationsWithout500() throws Exception {
+        long orderId = orderService.createOrder(new CreateOrderRequest("Gabi", "USD", 5_000L)).id();
+
+        int threads = 8;
+        CountDownLatch ready = new CountDownLatch(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            List<Future<String>> futures = new ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                futures.add(pool.submit(() -> {
+                    ready.countDown();
+                    start.await(5, TimeUnit.SECONDS);
+                    try {
+                        orderService.cancelOrder(orderId);
+                        return "CANCELLED";
+                    } catch (com.portfolio.outbox.exception.InvalidOrderStateException ex) {
+                        return "CONFLICT";
+                    }
+                }));
+            }
+            assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+
+            List<String> results = new ArrayList<>();
+            for (Future<String> f : futures) {
+                results.add(f.get(10, TimeUnit.SECONDS));
+            }
+            assertThat(results.stream().filter("CANCELLED"::equals).count()).isEqualTo(1);
+            assertThat(results.stream().filter("CONFLICT"::equals).count()).isEqualTo(threads - 1);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
 }
