@@ -1,0 +1,10 @@
+outbox:
+  relay:
+    scheduling-enabled: false
+    batch-size: 5
+    max-attempts: 3
+    initial-backoff: 2s
+    max-backoff: 30s
+    lease-duration: 30s
+  broker:
+    max-history-size: 50
