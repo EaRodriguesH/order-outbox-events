@@ -362,4 +362,132 @@ class OutboxReliabilityTest {
             pool.shutdownNow();
         }
     }
+
+    @Test
+    void shouldIsolateConcurrentDefaultRelayOnceCyclesWithUniqueLeaseOwnerPerCycle() throws Exception {
+        orderService.createOrder(new CreateOrderRequest("Helena", "USD", 4_200L));
+        MutableClock clock = new MutableClock(Instant.now().plusSeconds(1));
+
+        CountDownLatch cycle1InsideBroker = new CountDownLatch(1);
+        CountDownLatch cycle2InsideBroker = new CountDownLatch(1);
+        CountDownLatch cycle1Failed = new CountDownLatch(1);
+        CountDownLatch releaseCycle1Failure = new CountDownLatch(1);
+        AtomicInteger publishCalls = new AtomicInteger(0);
+
+        EventBroker staggeredBroker = new EventBroker() {
+            @Override
+            public void publish(OutboxMessage message) {
+                int call = publishCalls.incrementAndGet();
+                if (call == 1) {
+                    cycle1InsideBroker.countDown();
+                    try {
+                        releaseCycle1Failure.await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    throw new BrokerPublishException("Delayed failure from cycle 1");
+                }
+                // Cycle 2 is actively sending while Cycle 1 wakes up and fails
+                cycle2InsideBroker.countDown();
+                try {
+                    cycle1Failed.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                realBroker.publish(message);
+            }
+
+            @Override
+            public void subscribe(EventConsumer c) {
+                realBroker.subscribe(c);
+            }
+        };
+
+        OutboxRelay singleRelayInstance = new OutboxRelay(claimStore, staggeredBroker, properties, clock);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<RelayCycleResult> cycle1Future = pool.submit(() -> {
+                RelayCycleResult res = singleRelayInstance.relayOnce();
+                cycle1Failed.countDown();
+                return res;
+            });
+            assertThat(cycle1InsideBroker.await(5, TimeUnit.SECONDS)).isTrue();
+
+            // Lease expires; Cycle 2 claims via relayOnce() and enters broker
+            clock.advance(properties.getRelay().getLeaseDuration().plusSeconds(5));
+            Future<RelayCycleResult> cycle2Future = pool.submit(() -> singleRelayInstance.relayOnce());
+            assertThat(cycle2InsideBroker.await(5, TimeUnit.SECONDS)).isTrue();
+
+            // Cycle 1 fails while Cycle 2 is still in-flight (PROCESSING)
+            releaseCycle1Failure.countDown();
+
+            RelayCycleResult cycle1Result = cycle1Future.get(10, TimeUnit.SECONDS);
+            RelayCycleResult cycle2Result = cycle2Future.get(10, TimeUnit.SECONDS);
+
+            assertThat(cycle1Result.retried()).isZero();
+            assertThat(cycle2Result.published()).isEqualTo(1);
+
+            OutboxEvent finalEvent = outboxEventRepository.findAll().getFirst();
+            assertThat(finalEvent.getStatus()).isEqualTo(OutboxStatus.PUBLISHED);
+            assertThat(finalEvent.getAttemptCount()).isZero();
+            assertThat(notificationRepository.count()).isEqualTo(1);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void shouldNotDuplicatePublishInSlowBatchWhenDefaultRelayOnceOverlaps() throws Exception {
+        for (int i = 0; i < 5; i++) {
+            orderService.createOrder(new CreateOrderRequest("SlowBatch-" + i, "USD", 1_000L + i));
+        }
+        MutableClock clock = new MutableClock(Instant.now().plusSeconds(1));
+
+        CountDownLatch cycle1OnFirstEvent = new CountDownLatch(1);
+        CountDownLatch cycle2Finished = new CountDownLatch(1);
+        AtomicInteger brokerCalls = new AtomicInteger(0);
+
+        EventBroker slowBroker = new EventBroker() {
+            @Override
+            public void publish(OutboxMessage message) {
+                int call = brokerCalls.incrementAndGet();
+                if (call == 1) {
+                    cycle1OnFirstEvent.countDown();
+                    try {
+                        cycle2Finished.await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                realBroker.publish(message);
+            }
+
+            @Override
+            public void subscribe(EventConsumer c) {
+                realBroker.subscribe(c);
+            }
+        };
+
+        OutboxRelay singleRelayInstance = new OutboxRelay(claimStore, slowBroker, properties, clock);
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            Future<RelayCycleResult> cycle1Future = pool.submit(() -> singleRelayInstance.relayOnce());
+            assertThat(cycle1OnFirstEvent.await(5, TimeUnit.SECONDS)).isTrue();
+
+            // Lease expires while cycle 1 is stalled on event #1; cycle 2 claims remaining/expired events
+            clock.advance(properties.getRelay().getLeaseDuration().plusSeconds(5));
+            singleRelayInstance.relayOnce();
+            cycle2Finished.countDown();
+
+            cycle1Future.get(10, TimeUnit.SECONDS);
+
+            // Event #1 was already in broker when lease expired (at-least-once => 2 sends for #1),
+            // but events #2..#5 must NOT be sent again by cycle 1 because cycle 2 owns/published them.
+            assertThat(brokerCalls.get()).isEqualTo(6);
+            assertThat(outboxEventRepository.countByStatus(OutboxStatus.PUBLISHED)).isEqualTo(5);
+            assertThat(notificationRepository.count()).isEqualTo(5);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
 }

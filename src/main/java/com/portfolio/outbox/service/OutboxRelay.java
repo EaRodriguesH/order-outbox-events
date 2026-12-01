@@ -23,7 +23,7 @@ public class OutboxRelay {
     private final EventBroker eventBroker;
     private final OutboxProperties properties;
     private final Clock clock;
-    private final String defaultWorkerId;
+    private final String instanceId;
 
     public OutboxRelay(
             OutboxClaimStore claimStore,
@@ -34,7 +34,7 @@ public class OutboxRelay {
         this.eventBroker = eventBroker;
         this.properties = properties;
         this.clock = clock;
-        this.defaultWorkerId = "relay-" + UUID.randomUUID().toString().substring(0, 8);
+        this.instanceId = "relay-" + UUID.randomUUID().toString().substring(0, 8);
     }
 
     @Scheduled(fixedDelayString = "${outbox.relay.fixed-delay-ms:5000}")
@@ -42,11 +42,12 @@ public class OutboxRelay {
         if (!properties.getRelay().isSchedulingEnabled()) {
             return;
         }
-        relayOnce(defaultWorkerId);
+        relayOnce();
     }
 
     public RelayCycleResult relayOnce() {
-        return relayOnce(defaultWorkerId);
+        String cycleOwnerId = instanceId + "-" + UUID.randomUUID();
+        return relayOnce(cycleOwnerId);
     }
 
     public RelayCycleResult relayOnce(String workerId) {
